@@ -37,7 +37,46 @@ type nodeServer struct {
 	*csicommon.DefaultNodeServer
 	mounter      *mount.SafeFormatAndMount
 	mountContext map[string]*mountContext
-	mu           sync.RWMutex
+	// target paths with a NodePublishVolume or NodeUnpublishVolume call in progress
+	busyTargets map[string]struct{}
+	mu          sync.RWMutex
+}
+
+// Replaced in tests.
+var (
+	// startRclone starts the rclone mount daemon and returns its rc port. It returns before the mount exists.
+	startRclone = Mount
+	// isMountPoint tells if something is mounted on path.
+	isMountPoint = func(path string) (bool, error) {
+		notMnt, err := mount.New("").IsLikelyNotMountPoint(path)
+		return !notMnt, err
+	}
+	// stopRclone stops the rclone mount daemon of a mount that did not appear.
+	stopRclone = stopMount
+
+	// How long NodePublishVolume waits for rclone to mount the target path. The kubelet gives the call 2 minutes.
+	mountWaitTimeout  = 60 * time.Second
+	mountWaitInterval = 100 * time.Millisecond
+)
+
+// tryLockTarget marks targetPath as busy. It returns false if another call is working on it.
+func (ns *nodeServer) tryLockTarget(targetPath string) bool {
+	ns.mu.Lock()
+	defer ns.mu.Unlock()
+	if _, busy := ns.busyTargets[targetPath]; busy {
+		return false
+	}
+	if ns.busyTargets == nil {
+		ns.busyTargets = make(map[string]struct{})
+	}
+	ns.busyTargets[targetPath] = struct{}{}
+	return true
+}
+
+func (ns *nodeServer) unlockTarget(targetPath string) {
+	ns.mu.Lock()
+	defer ns.mu.Unlock()
+	delete(ns.busyTargets, targetPath)
 }
 
 func (ns *nodeServer) getMountContext(targetPath string) *mountContext {
@@ -69,6 +108,13 @@ func (ns *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 	glog.V(4).Infof("NodePublishVolume: called with args %+v", *req)
 
 	targetPath := req.GetTargetPath()
+
+	// The kubelet retries a call that passed its deadline while the first one still runs.
+	// A second rclone must not be started on the same target path.
+	if !ns.tryLockTarget(targetPath) {
+		return nil, status.Errorf(codes.Aborted, "an operation for target path %s is already in progress", targetPath)
+	}
+	defer ns.unlockTarget(targetPath)
 
 	notMnt, err := mount.New("").IsLikelyNotMountPoint(targetPath)
 	if err != nil {
@@ -116,7 +162,7 @@ func (ns *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 		return nil, e
 	}
 
-	rcPort, e := Mount(remote, remotePath, targetPath, configData, flags)
+	rcPort, e := startRclone(remote, remotePath, targetPath, configData, flags)
 	if e != nil {
 		if os.IsPermission(e) {
 			return nil, status.Error(codes.PermissionDenied, e.Error())
@@ -125,6 +171,17 @@ func (ns *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 			return nil, status.Error(codes.InvalidArgument, e.Error())
 		}
 		return nil, status.Error(codes.Internal, e.Error())
+	}
+
+	// rclone runs with --daemon --daemon-wait=0, so it has returned before the FUSE mount exists.
+	// The kubelet starts the pod's containers as soon as this call returns, and a container started
+	// before the mount binds the bare target directory: everything it writes stays on the node's disk,
+	// never reaches the remote, and later keeps the kubelet from removing the directory.
+	if e := waitForMount(ctx, targetPath); e != nil {
+		glog.Errorf("rclone did not mount %s: %v", targetPath, e)
+		// The kubelet retries: leave no daemon behind that could mount under or over the next one.
+		stopRclone(rcPort, targetPath)
+		return nil, status.Errorf(codes.Internal, "rclone did not mount %s: %v", targetPath, e)
 	}
 
 	// Save the mount context
@@ -180,6 +237,47 @@ func extractFlags(volumeContext map[string]string, secret *v1.Secret) (string, s
 	delete(flags, "remotePath")
 
 	return remote, remotePath, configData, flags, nil
+}
+
+// waitForMount returns when targetPath is a mount point. It fails when that takes longer
+// than mountWaitTimeout or than the caller is willing to wait.
+func waitForMount(ctx context.Context, targetPath string) error {
+	timeout := time.NewTimer(mountWaitTimeout)
+	defer timeout.Stop()
+	tick := time.NewTicker(mountWaitInterval)
+	defer tick.Stop()
+
+	for {
+		mounted, err := isMountPoint(targetPath)
+		if err == nil && mounted {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timeout.C:
+			if err != nil {
+				return fmt.Errorf("not mounted after %s: %v", mountWaitTimeout, err)
+			}
+			return fmt.Errorf("not mounted after %s", mountWaitTimeout)
+		case <-tick.C:
+		}
+	}
+}
+
+// stopMount asks the rclone daemon behind rcPort to quit, which also unmounts,
+// and unmounts targetPath if rclone still got to mount it.
+func stopMount(rcPort int, targetPath string) {
+	if _, err := RcloneRPC(fmt.Sprintf("localhost:%d", rcPort), "core/quit", "{}"); err != nil {
+		glog.Warningf("could not stop rclone for %s: %v", targetPath, err)
+	}
+	// give rclone a moment to unmount on its way out
+	time.Sleep(time.Second)
+	if mounted, err := isMountPoint(targetPath); err == nil && mounted {
+		if err := mount.New("").Unmount(targetPath); err != nil {
+			glog.Warningf("could not unmount %s: %v", targetPath, err)
+		}
+	}
 }
 
 // https://rclone.org/rc/#core-stats
@@ -238,6 +336,13 @@ func (ns *nodeServer) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpu
 		return nil, status.Error(codes.InvalidArgument, "NodeUnpublishVolume Target Path must be provided")
 	}
 
+	// Waiting for uploads below can take longer than the kubelet's deadline for this call (2 minutes).
+	// The kubelet then calls again while the first call still runs: let only one work on the target path.
+	if !ns.tryLockTarget(targetPath) {
+		return nil, status.Errorf(codes.Aborted, "an operation for target path %s is already in progress", targetPath)
+	}
+	defer ns.unlockTarget(targetPath)
+
 	mountContext := ns.getMountContext(targetPath)
 	rcPort := mountContext.rcPort
 
@@ -292,6 +397,13 @@ func (ns *nodeServer) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpu
 	m := mount.New("")
 
 	notMnt, err := m.IsLikelyNotMountPoint(targetPath)
+	if os.IsNotExist(err) {
+		// Nothing left to unpublish, for example because an earlier call that the kubelet had given up on
+		// has unmounted and removed the target path. The call must succeed (CSI spec, NodeUnpublishVolume),
+		// or the kubelet retries forever and the volume stays in the node's volumesInUse.
+		glog.V(4).Infof("Target path %s does not exist, nothing to unmount", targetPath)
+		return &csi.NodeUnpublishVolumeResponse{}, nil
+	}
 	if err != nil && !mount.IsCorruptedMnt(err) {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -345,7 +457,7 @@ func getSecret(secretName string) (*v1.Secret, error) {
 
 	namespace, _, err := kubeconfig.Namespace()
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "can't get current namespace, error %s", secretName, err)
+		return nil, status.Errorf(codes.Internal, "can't get current namespace for secret %s, error %s", secretName, err)
 	}
 
 	glog.V(4).Infof("Loading csi-rclone connection defaults from secret %s/%s", namespace, secretName)
