@@ -1,6 +1,9 @@
 package rclone
 
 import (
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -31,7 +34,7 @@ func unpublishRequest(targetPath string) *csi.NodeUnpublishVolumeRequest {
 // stubMount replaces the rclone start, the mount point check and the rclone stop for one test.
 func stubMount(t *testing.T, start func(targetPath string) (int, error), mounted func(string) (bool, error), stop func(int, string)) {
 	origStart, origMounted, origStop := startRclone, isMountPoint, stopRclone
-	origTimeout, origInterval := mountWaitTimeout, mountWaitInterval
+	origTimeout, origInterval, origStopTimeout := mountWaitTimeout, mountWaitInterval, stopMountTimeout
 	startRclone = func(remote, remotePath, targetPath, configData string, flags map[string]string) (int, error) {
 		return start(targetPath)
 	}
@@ -40,7 +43,7 @@ func stubMount(t *testing.T, start func(targetPath string) (int, error), mounted
 	mountWaitInterval = 5 * time.Millisecond
 	t.Cleanup(func() {
 		startRclone, isMountPoint, stopRclone = origStart, origMounted, origStop
-		mountWaitTimeout, mountWaitInterval = origTimeout, origInterval
+		mountWaitTimeout, mountWaitInterval, stopMountTimeout = origTimeout, origInterval, origStopTimeout
 	})
 }
 
@@ -123,6 +126,65 @@ func TestNodePublishVolumeGivesUpWhenCallerDoes(t *testing.T) {
 	}
 	if !stopped {
 		t.Error("the rclone daemon was not stopped")
+	}
+}
+
+// A daemon that accepts the quit request and never answers must not keep the target path locked.
+func TestNodePublishVolumeReleasesTargetWhenStoppingRcloneHangs(t *testing.T) {
+	targetPath := filepath.Join(t.TempDir(), "mount")
+	hang := make(chan struct{})
+	defer close(hang)
+
+	stubMount(t,
+		func(string) (int, error) { return 5575, nil },
+		func(string) (bool, error) { return false, nil },
+		func(int, string) { <-hang },
+	)
+	mountWaitTimeout = 20 * time.Millisecond
+	stopMountTimeout = 50 * time.Millisecond
+
+	ns := &nodeServer{}
+	done := make(chan error, 1)
+	go func() {
+		_, err := ns.NodePublishVolume(context.Background(), publishRequest(targetPath))
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		if status.Code(err) != codes.Internal {
+			t.Fatalf("expected Internal, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("NodePublishVolume did not return while stopping rclone hung")
+	}
+	if !ns.tryLockTarget(targetPath) {
+		t.Error("target path still locked, the kubelet's retries would all get Aborted")
+	}
+}
+
+// The quit request itself gives up on a daemon that does not answer.
+func TestStopMountDoesNotWaitForeverForRclone(t *testing.T) {
+	hang := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-hang }))
+	defer srv.Close()
+	defer close(hang)
+
+	origRPCTimeout, origMounted := stopRPCTimeout, isMountPoint
+	stopRPCTimeout = 50 * time.Millisecond
+	isMountPoint = func(string) (bool, error) { return false, nil }
+	defer func() { stopRPCTimeout, isMountPoint = origRPCTimeout, origMounted }()
+
+	port := srv.Listener.Addr().(*net.TCPAddr).Port
+	done := make(chan struct{})
+	go func() {
+		stopMount(port, filepath.Join(t.TempDir(), "mount"))
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("stopMount did not return for a daemon that never answers")
 	}
 }
 

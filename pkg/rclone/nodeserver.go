@@ -57,6 +57,10 @@ var (
 	// How long NodePublishVolume waits for rclone to mount the target path. The kubelet gives the call 2 minutes.
 	mountWaitTimeout  = 60 * time.Second
 	mountWaitInterval = 100 * time.Millisecond
+	// How long NodePublishVolume waits for the rclone daemon of a failed mount to be stopped.
+	stopMountTimeout = 30 * time.Second
+	// How long the quit request to that daemon may take.
+	stopRPCTimeout = 10 * time.Second
 )
 
 // tryLockTarget marks targetPath as busy. It returns false if another call is working on it.
@@ -180,7 +184,18 @@ func (ns *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 	if e := waitForMount(ctx, targetPath); e != nil {
 		glog.Errorf("rclone did not mount %s: %v", targetPath, e)
 		// The kubelet retries: leave no daemon behind that could mount under or over the next one.
-		stopRclone(rcPort, targetPath)
+		// The stop talks to that daemon and to a mount that may hang, and the caller may be gone already:
+		// never let it hold the target path's lock for good, or every retry would get Aborted.
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			stopRclone(rcPort, targetPath)
+		}()
+		select {
+		case <-stopped:
+		case <-time.After(stopMountTimeout):
+			glog.Errorf("stopping rclone for %s took longer than %s, giving up on it", targetPath, stopMountTimeout)
+		}
 		return nil, status.Errorf(codes.Internal, "rclone did not mount %s: %v", targetPath, e)
 	}
 
@@ -268,7 +283,8 @@ func waitForMount(ctx context.Context, targetPath string) error {
 // stopMount asks the rclone daemon behind rcPort to quit, which also unmounts,
 // and unmounts targetPath if rclone still got to mount it.
 func stopMount(rcPort int, targetPath string) {
-	if _, err := RcloneRPC(fmt.Sprintf("localhost:%d", rcPort), "core/quit", "{}"); err != nil {
+	client := &http.Client{Timeout: stopRPCTimeout}
+	if _, err := rcloneRPC(client, fmt.Sprintf("localhost:%d", rcPort), "core/quit", "{}"); err != nil {
 		glog.Warningf("could not stop rclone for %s: %v", targetPath, err)
 	}
 	// give rclone a moment to unmount on its way out
@@ -296,6 +312,10 @@ type rcVfsStatsResponse struct {
 
 // RcloneRPC is a helper function to call rclone rc server
 func RcloneRPC(host string, method string, input string) (output string, err error) {
+	return rcloneRPC(&http.Client{}, host, method, input)
+}
+
+func rcloneRPC(client *http.Client, host string, method string, input string) (output string, err error) {
 	url := fmt.Sprintf("http://%s/%s", host, method)
 
 	// Create a POST request to API
@@ -306,9 +326,6 @@ func RcloneRPC(host string, method string, input string) (output string, err err
 
 	// Set the content type to JSON
 	req.Header.Set("Content-Type", "application/json")
-
-	// Create a new HTTP client
-	client := &http.Client{}
 
 	// Send the request via the client
 	resp, err := client.Do(req)
