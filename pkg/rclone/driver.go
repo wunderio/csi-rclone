@@ -9,6 +9,7 @@ import (
 type Driver struct {
 	csiDriver *csicommon.CSIDriver
 	endpoint  string
+	nodeID    string
 
 	ns *nodeServer
 	cs *controllerServer
@@ -25,6 +26,7 @@ func NewDriver(nodeID, endpoint string) *Driver {
 	d := &Driver{}
 
 	d.endpoint = endpoint
+	d.nodeID = nodeID
 
 	d.csiDriver = csicommon.NewCSIDriver(DriverName, DriverVersion, nodeID)
 	d.csiDriver.AddVolumeCapabilityAccessModes([]csi.VolumeCapability_AccessMode_Mode{csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER})
@@ -55,5 +57,7 @@ func (d *Driver) Run() {
 		d.cs,
 		d.ns,
 	)
+	// Run after the gRPC server is up, pod deletion triggers NodeUnpublishVolume calls
+	go recoverStaleMounts(d.nodeID)
 	s.Wait()
 }
