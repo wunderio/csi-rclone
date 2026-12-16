@@ -1,5 +1,17 @@
 # CHANGELOG
 
+3.1.3:
+  - NodePublishVolume returns only once rclone has mounted the target path (60 second limit, then the rclone daemon is stopped
+    and the call fails, so the kubelet retries). Until now it returned as soon as the rclone daemon was started, and a container
+    that started before the mount appeared wrote into the bare target directory on the node: those files never reached the remote,
+    and after the pod ended the kubelet could not remove the directory ("directory not empty") and kept the volume in use.
+  - NodeUnpublishVolume succeeds when the target path does not exist, as the CSI spec asks. It used to fail with
+    "stat ...: no such file or directory" forever when an earlier call, which the kubelet had given up on while it waited
+    for uploads, removed the target path.
+  - Only one NodePublishVolume or NodeUnpublishVolume call works on a target path at a time, further calls get "Aborted"
+    until it finishes.
+  - Deployment manifests updated to v3.1.3
+
 3.1.2:
   - Move fusermount3 to /usr/local/bin so the Ubuntu 26.04+ host AppArmor "fusermount3" profile (attached to /usr/bin/fusermount3)
     does not deny rclone mounts into kubelet pod volume directories.
