@@ -1,13 +1,23 @@
 package rclone
 
 import (
+	"sync"
+
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 )
 
-var clientset *kubernetes.Clientset
+var (
+	clientset   *kubernetes.Clientset
+	clientsetMu sync.Mutex
+)
 
+// GetK8sClient returns a shared in-cluster client. It's called concurrently from gRPC handlers
+// and the stale mount recovery, so creation is guarded. A failed attempt is not cached.
 func GetK8sClient() (*kubernetes.Clientset, error) {
+	clientsetMu.Lock()
+	defer clientsetMu.Unlock()
+
 	if clientset != nil {
 		return clientset, nil
 	}
@@ -17,9 +27,10 @@ func GetK8sClient() (*kubernetes.Clientset, error) {
 		return nil, e
 	}
 
-	clientset, e = kubernetes.NewForConfig(config)
+	c, e := kubernetes.NewForConfig(config)
 	if e != nil {
 		return nil, e
 	}
+	clientset = c
 	return clientset, nil
 }
