@@ -44,7 +44,7 @@ spec:
             capabilities:
               add: ["SYS_ADMIN"]
             allowPrivilegeEscalation: true
-          image: wunderio/csi-rclone:v3.1.2
+          image: wunderio/csi-rclone:v3.2.0
           args:
             - "/bin/csi-rclone-plugin"
             - "--nodeid=$(NODE_ID)"
@@ -58,10 +58,6 @@ spec:
             - name: CSI_ENDPOINT
               value: unix://plugin/csi.sock
           imagePullPolicy: "Always"
-          lifecycle:
-            postStart:
-              exec:
-                command: ["/bin/sh", "-c", "mount -t fuse.rclone | while read -r mount; do umount $(echo $mount | awk '{print $3}') || true ; done"]
           volumeMounts:
             - name: plugin-dir
               mountPath: /plugin

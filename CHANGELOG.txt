@@ -1,5 +1,13 @@
 # CHANGELOG
 
+3.2.0:
+  - Stale mount recovery on node plugin startup. rclone mount processes die when the node plugin restarts (e.g. upgrade),
+    leaving workloads with I/O errors ("transport endpoint is not connected"). The plugin now unmounts stale rclone mounts
+    and deletes affected pods so their controllers recreate them with fresh mounts. Pods without an owner are only logged.
+  - Node plugin postStart unmount hook removed, it's replaced by the recovery routine.
+  - Node plugin ClusterRole requires `get`, `list`, `delete` permissions on `pods` now.
+  - Deployment manifests updated to v3.2.0
+
 3.1.2:
   - Move fusermount3 to /usr/local/bin so the Ubuntu 26.04+ host AppArmor "fusermount3" profile (attached to /usr/bin/fusermount3)
     does not deny rclone mounts into kubelet pod volume directories.
